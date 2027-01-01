@@ -543,7 +543,7 @@
           maxY = Math.max(maxY, y + h);
         });
         this.groups.push({
-          title: `Contained in ${this.graph.default || "default"} · Safe to Clean`,
+          title: `Contained in ${this.graph.default || "default"} · Likely merged`,
           count: mergedInDefault.length,
           x: 60,
           y: startY - 34,
@@ -730,6 +730,8 @@
             deltaHtml = `<span class="bc-delta">orphan</span>`;
           } else if (b.ahead != null && b.behind != null) {
             deltaHtml = `<span class="bc-delta">+${b.ahead} -${b.behind}</span>`;
+          } else {
+            deltaHtml = `<span class="bc-delta">not compared</span>`;
           }
         }
 
@@ -742,7 +744,7 @@
           if (d.staged) dirtyParts.push(`${d.staged}S`);
           if (d.modified) dirtyParts.push(`${d.modified}M`);
           if (d.untracked) dirtyParts.push(`${d.untracked}U`);
-          const dirtyText = d.clean ? "clean" : dirtyParts.join(" ");
+          const dirtyText = d.clean == null ? "status unknown" : d.clean ? "clean" : dirtyParts.join(" ");
           badges.push(
             `<span class="pill cyan" title="Worktree: ${esc(b.worktree.name)}">WT · ${esc(b.worktree.name)} (${esc(dirtyText)})</span>`,
           );

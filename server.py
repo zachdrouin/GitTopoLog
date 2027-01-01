@@ -16,7 +16,7 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parent
-PORT = int(os.getenv("GTL_PORT") or os.getenv("ATC_PORT", "8430"))
+PORT = int(os.getenv("GTL_PORT") or "8430")
 CACHE = ROOT / ".github-cache.json"
 CAPTURE_DIRS = (
     "output/playwright",
@@ -25,6 +25,22 @@ CAPTURE_DIRS = (
     ".playwright-cli",
 )
 IMAGE = re.compile(r"\.(png|jpe?g|gif|webp|avif)$", re.I)
+
+# A checkout's own .git/config can name programs for Git to run. Reading history
+# never needs them, so override every such setting the commands below can reach.
+SAFE_CONFIG = (
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=" + os.devnull,
+    "-c", "log.showSignature=false",
+    "-c", "diff.submodule=short",
+)
+SAFE_DIFF = ("--no-ext-diff", "--no-textconv")
+# Block every transport so a partial clone never downloads missing objects.
+SAFE_ENV = {
+    "GIT_ALLOW_PROTOCOL": "",
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+}
 
 sync_lock = threading.Lock()
 graph_lock = threading.Lock()
@@ -48,25 +64,67 @@ def load_catalog():
 
 catalog: dict = {}
 local: dict[str, dict] = {}
+# Object folders of additional clones, keyed by the primary checkout's path.
+alternates: dict[str, str] = {}
+scan_roots = [ROOT.parent]
 error = ""
 
 
-def run(*args, timeout=35, input_data=None):
+def run(*args, timeout=35, input_data=None, objects=None):
     if catalog.get("demo") and args[0] != "git":
         raise ValueError("Demo mode is offline")
+    env = None
+    if args[0] == "git":
+        args = ("git", *SAFE_CONFIG, *args[1:])
+        env = {**os.environ, **SAFE_ENV}
+        if objects:
+            env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = objects
     return subprocess.check_output(
-        args, stderr=subprocess.PIPE, timeout=timeout, input=input_data
+        args, stderr=subprocess.PIPE, timeout=timeout, input=input_data, env=env
     )
 
 
+def lines(text):
+    # str.splitlines also breaks on separators that are valid in commit titles.
+    return text.split("\n") if text else []
+
+
 def git(path, *args, timeout=35, input_data=None):
-    return run(
-        "git", "-C", str(path), *args, timeout=timeout, input_data=input_data
+    return git_bytes(
+        path, *args, timeout=timeout, input_data=input_data
     ).decode(errors="replace").strip()
 
 
-def git_bytes(path, *args, timeout=35):
-    return run("git", "-C", str(path), *args, timeout=timeout)
+def git_lines(path, *args, timeout=35, input_data=None):
+    return lines(git(path, *args, timeout=timeout, input_data=input_data))
+
+
+def git_bytes(path, *args, timeout=35, input_data=None):
+    return run("git", "-C", str(path), *args, timeout=timeout, input_data=input_data,
+               objects=alternates.get(str(path)))
+
+
+def parse_changes(raw):
+    """Read NUL-separated --name-status output as (status, paths) pairs."""
+    fields = iter(raw.decode(errors="replace").split("\0"))
+    changes = []
+    for status in fields:
+        if status:
+            paths = [next(fields)]
+            if status[0] in "RC":
+                paths.append(next(fields))
+            changes.append((status, paths))
+    return changes
+
+
+def name_status(path, base, tip, *options, timeout=35):
+    command = ("diff", *SAFE_DIFF, "--name-status", "-z", *options)
+    try:
+        raw = git_bytes(path, *command, base, tip, timeout=timeout)
+    except subprocess.CalledProcessError:
+        # Rename detection reads file contents, which a partial clone may lack.
+        raw = git_bytes(path, *command, "--no-renames", base, tip, timeout=timeout)
+    return parse_changes(raw)
 
 
 def api(route, *options):
@@ -90,6 +148,21 @@ def normalize_subject(s):
     return re.sub(r"\s+", " ", s).strip().lower()
 
 
+def api_partial(route, *options):
+    """GraphQL can return usable data next to errors, which gh reports as failure."""
+    try:
+        return api(route, *options), False
+    except subprocess.CalledProcessError as e:
+        try:
+            result = json.loads(e.output)
+            usable = result["data"]["viewer"]["repositories"]["nodes"] is not None
+        except (TypeError, ValueError, KeyError):
+            usable = False
+        if not usable:
+            raise
+        return result, True
+
+
 QUERY = """query($after:String) {
 viewer { login repositories(first:20,after:$after,orderBy:{field:PUSHED_AT,direction:DESC},
 affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]) {
@@ -110,17 +183,24 @@ def refresh():
     try:
         repos = {}
         cursor = []
+        skipped = False
         while True:
-            v = api("graphql", "-f", "query=" + QUERY, *cursor)["data"]["viewer"]
+            result, partial = api_partial("graphql", "-f", "query=" + QUERY, *cursor)
+            skipped = skipped or partial
+            v = result["data"]["viewer"]
             page = v["repositories"]
             for r in page["nodes"]:
+                # Organizations can withhold a repository, for example until SSO.
+                if not r or not r["refs"] or not r["pullRequests"]:
+                    skipped = True
+                    continue
                 key = r["nameWithOwner"]
                 refs = r["refs"]
-                branches = {b["name"]: b["target"] for b in refs["nodes"]}
+                branches = {b["name"]: b["target"] for b in refs["nodes"] if b and b["target"]}
                 default = r["defaultBranchRef"]
-                if default:
+                if default and default["target"]:
                     branches[default["name"]] = default["target"]
-                prs = r["pullRequests"]["nodes"]
+                prs = [p for p in r["pullRequests"]["nodes"] if p]
                 repos[key] = dict(
                     name=key.split("/")[1],
                     private=r["isPrivate"],
@@ -140,7 +220,11 @@ def refresh():
         tmp.write_text(json.dumps(data), encoding="utf-8")
         tmp.replace(CACHE)
         catalog = data
-        error = ""
+        error = (
+            "Some GitHub repositories could not be read. Check organization access, such as SSO."
+            if skipped
+            else ""
+        )
         with graph_lock:
             graph_cache.clear()
     except Exception as e:
@@ -151,17 +235,45 @@ def refresh():
         sync_lock.release()
 
 
+def unknown_status():
+    return {"staged": 0, "modified": 0, "untracked": 0, "conflicts": 0, "clean": None}
+
+
+def is_dirty(wt):
+    # None means Git could not report a status.
+    return not wt["bare"] and wt["dirty"]["clean"] is False
+
+
+def without_local_filters(path):
+    """Options that disable content filters defined by the checkout itself."""
+    raw = git(path, "config", "--list", "--show-scope", "--name-only", "-z", timeout=3)
+    fields = raw.split("\0")
+    options = []
+    for scope, key in zip(fields[::2], fields[1::2]):
+        if scope not in ("local", "worktree") or not key.startswith("filter."):
+            continue
+        name, _, setting = key.rpartition(".")
+        if setting not in ("clean", "smudge", "process", "required"):
+            continue
+        if "=" in name:
+            raise ValueError("This filter cannot be overridden")
+        options += ["-c", key + ("=false" if setting == "required" else "=")]
+    return options
+
+
 def worktree_dirty(wt_path):
-    counts = {"staged": 0, "modified": 0, "untracked": 0, "conflicts": 0, "clean": True}
+    counts = unknown_status()
     if not wt_path or not wt_path.exists():
         return counts
     try:
-        out = run("git", "--no-optional-locks", "-C", str(wt_path), "status", "--porcelain=v1", timeout=3).decode(
+        # Ignore edits inside submodules, which carry their own Git config.
+        out = run("git", "--no-optional-locks", *without_local_filters(wt_path), "-C", str(wt_path),
+                  "status", "--porcelain=v1", "--ignore-submodules=dirty", timeout=3).decode(
             errors="replace"
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         return counts
-    for line in out.splitlines():
+    for line in lines(out):
         if len(line) < 2:
             continue
         x, y = line[0], line[1]
@@ -199,9 +311,9 @@ def parse_worktrees(repo_path):
             "locked": False,
             "prunable": False,
             "main": idx == 0,
-            "dirty": {"staged": 0, "modified": 0, "untracked": 0, "conflicts": 0, "clean": True},
+            "dirty": unknown_status(),
         }
-        for line in block.splitlines():
+        for line in lines(block):
             if line.startswith("worktree "):
                 p = Path(line[9:].strip())
                 wt["path"] = p
@@ -227,10 +339,11 @@ def parse_worktrees(repo_path):
 
 
 def scan():
-    global local
+    global local, alternates
     found: dict[str, dict] = {}
+    objects: dict[str, list[str]] = {}
     seen_roots: set[Path] = set()
-    for base in [ROOT.parent, ROOT.parent / "CascadeProjects"]:
+    for base in scan_roots:
         try:
             if not base.exists():
                 continue
@@ -261,12 +374,12 @@ def scan():
                     for w in wts
                     if w["branch"] and not w["bare"]
                 }
-                head_lines = git(
+                head_lines = git_lines(
                     primary,
                     "for-each-ref",
                     "--format=%(refname:short)%00%(objectname)%00%(committerdate:iso8601-strict)%00%(authorname)%00%(upstream:short)%00%(subject)",
                     "refs/heads",
-                ).splitlines()
+                )
                 heads = {}
                 for line in head_lines:
                     parts = line.split("\0", 5)
@@ -282,12 +395,12 @@ def scan():
                         local=True,
                         worktreeIndex=wt_by_branch.get(name),
                     )
-                remote_lines = git(
+                remote_lines = git_lines(
                     primary,
                     "for-each-ref",
                     "--format=%(refname:short)%00%(objectname)%00%(committerdate:iso8601-strict)%00%(authorname)%00%(subject)",
                     "refs/remotes/origin",
-                ).splitlines()
+                )
                 remotes = {}
                 for line in remote_lines:
                     parts = line.split("\0", 4)
@@ -314,6 +427,11 @@ def scan():
                                 heads[w_copy["branch"]]["worktreeIndex"] = w_copy["index"]
                     existing["heads"].update(heads)
                     existing["remotes"].update(remotes)
+                    # Let the primary checkout read commits saved only in this clone.
+                    shared = path / git(path, "rev-parse", "--git-path", "objects")
+                    shallow = git(path, "rev-parse", "--is-shallow-repository") == "true"
+                    if not shallow and os.pathsep not in str(shared):
+                        objects.setdefault(str(existing["path"]), []).append(str(shared))
                 else:
                     found[key] = {
                         "path": primary,
@@ -323,6 +441,7 @@ def scan():
                     }
             except (OSError, ValueError, subprocess.SubprocessError):
                 continue
+    alternates = {path: os.pathsep.join(extra) for path, extra in objects.items()}
     local = found
 
 
@@ -359,24 +478,18 @@ def snapshot():
                 branches["origin/" + name] = old
             branches[name] = dict(b, pushed=bool(old and old["oid"] == b["oid"]))
         wts = _serialize_worktrees(entry)
-        dirty_count = sum(1 for w in wts if not w["bare"] and not w["dirty"]["clean"])
+        dirty_count = sum(1 for w in wts if is_dirty(w))
         default_name = r.get("default")
         default_head = branches.get(default_name) if default_name else None
         default_oid = default_head.get("oid") if default_head else None
-        default_norm = (
-            normalize_subject(default_head.get("messageHeadline", ""))
-            if default_head
-            else ""
+        same_as_default = sum(
+            1
+            for bname, binfo in branches.items()
+            if bname != default_name
+            and not bname.startswith("origin/")
+            and default_oid
+            and binfo.get("oid") == default_oid
         )
-        likely_contained = 0
-        for bname, binfo in branches.items():
-            if bname == default_name or bname.startswith("origin/"):
-                continue
-            if default_oid and binfo.get("oid") == default_oid:
-                likely_contained += 1
-            elif default_norm and len(default_norm) >= 12:
-                if normalize_subject(binfo.get("messageHeadline", "")) == default_norm:
-                    likely_contained += 1
         repos[k] = dict(
             r,
             branches=branches,
@@ -385,7 +498,7 @@ def snapshot():
             worktrees=wts,
             dirtyCount=dirty_count,
             localCount=len(heads),
-            likelyContained=likely_contained,
+            sameAsDefault=same_as_default,
         )
     return dict(data, repos=repos, error=error)
 
@@ -407,10 +520,11 @@ def working_images(path):
         files = git(
             path,
             "ls-files",
+            "-z",
             "--others",
             "--",
             *CAPTURE_DIRS,
-        ).splitlines()
+        ).split("\0")
     except (OSError, subprocess.SubprocessError):
         return []
     root = path.resolve()
@@ -496,7 +610,7 @@ def analyze_repo(k, remote_compare=True):
     fp_parts = [
         f"{k}:{len(wts)}:{len(prs)}",
         ",".join(
-            f"{w['index']}:{w['head']}:{w['dirty']['staged']}:{w['dirty']['modified']}:{w['dirty']['untracked']}"
+            f"{w['index']}:{w['head']}:{w['dirty']['staged']}:{w['dirty']['modified']}:{w['dirty']['untracked']}:{w['dirty']['clean']}"
             for w in wts
         ),
     ]
@@ -565,8 +679,9 @@ def analyze_repo(k, remote_compare=True):
                 "worktree": wt_by_branch.get(name),
                 "pr": pr_by_branch.get(name),
                 "prefix": _branch_prefix(name),
-                "ahead": 0,
-                "behind": 0,
+                "ahead": None,
+                "behind": None,
+                "compared": False,
                 "isOrphan": False,
                 "mergeBase": None,
                 "changedFiles": [],
@@ -574,6 +689,7 @@ def analyze_repo(k, remote_compare=True):
                 "changedImages": [],
                 "uniqueCommits": [],
                 "containedBy": [],
+                "similarTitle": None,
                 "contains": [],
                 "duplicates": [],
                 "overlaps": [],
@@ -595,8 +711,9 @@ def analyze_repo(k, remote_compare=True):
                     "worktree": None,
                     "pr": None,
                     "prefix": "origin",
-                    "ahead": 0,
-                    "behind": 0,
+                    "ahead": None,
+                    "behind": None,
+                    "compared": False,
                     "isOrphan": False,
                     "mergeBase": None,
                     "changedFiles": [],
@@ -604,6 +721,7 @@ def analyze_repo(k, remote_compare=True):
                     "changedImages": [],
                     "uniqueCommits": [],
                     "containedBy": [],
+                    "similarTitle": None,
                     "contains": [],
                     "duplicates": [],
                     "overlaps": [],
@@ -625,8 +743,9 @@ def analyze_repo(k, remote_compare=True):
                     "worktree": None,
                     "pr": pr_by_branch.get(name),
                     "prefix": _branch_prefix(name),
-                    "ahead": 0,
-                    "behind": 0,
+                    "ahead": None,
+                    "behind": None,
+                    "compared": False,
                     "isOrphan": False,
                     "mergeBase": None,
                     "changedFiles": [],
@@ -634,6 +753,7 @@ def analyze_repo(k, remote_compare=True):
                     "changedImages": [],
                     "uniqueCommits": [],
                     "containedBy": [],
+                    "similarTitle": None,
                     "contains": [],
                     "duplicates": [],
                     "overlaps": [],
@@ -655,8 +775,9 @@ def analyze_repo(k, remote_compare=True):
                     "worktree": None,
                     "pr": pr_by_branch.get(name),
                     "prefix": _branch_prefix(name),
-                    "ahead": 0,
-                    "behind": 0,
+                    "ahead": None,
+                    "behind": None,
+                    "compared": False,
                     "isOrphan": False,
                     "mergeBase": None,
                     "changedFiles": [],
@@ -664,6 +785,7 @@ def analyze_repo(k, remote_compare=True):
                     "changedImages": [],
                     "uniqueCommits": [],
                     "containedBy": [],
+                    "similarTitle": None,
                     "contains": [],
                     "duplicates": [],
                     "overlaps": [],
@@ -685,8 +807,9 @@ def analyze_repo(k, remote_compare=True):
                 "worktree": None,
                 "pr": pr_by_branch.get(name),
                 "prefix": _branch_prefix(name),
-                "ahead": 0,
-                "behind": 0,
+                "ahead": None,
+                "behind": None,
+                "compared": False,
                 "isOrphan": False,
                 "mergeBase": None,
                 "changedFiles": [],
@@ -694,6 +817,7 @@ def analyze_repo(k, remote_compare=True):
                 "changedImages": [],
                 "uniqueCommits": [],
                 "containedBy": [],
+                "similarTitle": None,
                 "contains": [],
                 "duplicates": [],
                 "overlaps": [],
@@ -709,7 +833,7 @@ def analyze_repo(k, remote_compare=True):
         else:
             default_name = next(iter(branches), None)
     if default_name and default_name in branches:
-        branches[default_name]["isDefault"] = True
+        branches[default_name].update(isDefault=True, ahead=0, behind=0, compared=True)
 
     def priority_key(b):
         return (
@@ -781,6 +905,7 @@ def analyze_repo(k, remote_compare=True):
         if default_name in group:
             for other in group:
                 if other != default_name:
+                    branches[other].update(ahead=0, behind=0, compared=True)
                     add_contained(
                         other,
                         default_name,
@@ -836,7 +961,7 @@ def analyze_repo(k, remote_compare=True):
         # Precompute default commits & patch-ids for squash-merge detection
         default_recent: list[tuple[str, str, str]] = []
         try:
-            d_lines = git(
+            d_lines = git_lines(
                 primary_path,
                 "log",
                 "-n",
@@ -844,7 +969,7 @@ def analyze_repo(k, remote_compare=True):
                 "--format=%H%x00%aI%x00%s",
                 default_oid,
                 timeout=5,
-            ).splitlines()
+            )
             for line in d_lines:
                 parts = line.split("\0", 2)
                 if len(parts) == 3:
@@ -855,7 +980,7 @@ def analyze_repo(k, remote_compare=True):
         default_patch_ids: dict[str, str] = {}
         try:
             raw_patches = git_bytes(
-                primary_path, "log", "-p", "-n", "40", default_oid, timeout=8
+                primary_path, "log", "-p", *SAFE_DIFF, "-n", "40", default_oid, timeout=8
             )
             if len(raw_patches) <= 4_000_000:
                 pid_out = subprocess.check_output(
@@ -887,49 +1012,33 @@ def analyze_repo(k, remote_compare=True):
                     behind_s, ahead_s = lr.split()
                     b["behind"] = int(behind_s)
                     b["ahead"] = int(ahead_s)
+                    b["compared"] = b["ahead"] == 0
                 except (ValueError, OSError, subprocess.SubprocessError):
-                    b["isOrphan"] = True
-                    b["ahead"] = None
-                    b["behind"] = None
+                    pass
 
-                if not b["isOrphan"]:
-                    try:
-                        mb = git(
-                            primary_path,
-                            "merge-base",
-                            default_oid,
-                            oid,
-                            timeout=4,
-                        )
-                        b["mergeBase"] = mb or None
-                    except (OSError, subprocess.SubprocessError):
-                        b["mergeBase"] = None
-                    if not b["mergeBase"]:
-                        b["isOrphan"] = True
-                        b["ahead"] = None
-                        b["behind"] = None
+                try:
+                    b["mergeBase"] = git(
+                        primary_path,
+                        "merge-base",
+                        default_oid,
+                        oid,
+                        timeout=4,
+                    )
+                except subprocess.CalledProcessError as e:
+                    # Exit 1 means no shared history. Other codes are failures.
+                    if e.returncode == 1:
+                        b.update(isOrphan=True, ahead=None, behind=None)
+                except (OSError, subprocess.SubprocessError):
+                    pass
 
                 if b["mergeBase"] and (b["ahead"] or 0) > 0:
                     try:
-                        diff_lines = git(
-                            primary_path,
-                            "-c",
-                            "core.quotePath=false",
-                            "diff",
-                            "--name-status",
-                            b["mergeBase"],
-                            oid,
-                            timeout=5,
-                        ).splitlines()
                         changes = []
                         fset = set()
-                        for dl in diff_lines:
-                            parts = dl.split("\t")
-                            if len(parts) >= 2:
-                                st = parts[0]
-                                fpath = parts[-1]
-                                changes.append({"status": st, "path": fpath})
-                                fset.add(fpath)
+                        for st, paths in name_status(primary_path, b["mergeBase"], oid, timeout=5):
+                            changes.append({"status": st, "path": paths[-1]})
+                            fset.update(paths)
+                        b["compared"] = True
                         b["changedFileCount"] = len(changes)
                         b["changedFiles"] = changes[:500]
                         b["changedImages"] = images(
@@ -940,7 +1049,7 @@ def analyze_repo(k, remote_compare=True):
                         pass
 
                     try:
-                        u_lines = git(
+                        u_lines = git_lines(
                             primary_path,
                             "log",
                             "-n",
@@ -948,7 +1057,7 @@ def analyze_repo(k, remote_compare=True):
                             "--format=%H%x00%P%x00%aI%x00%an%x00%s",
                             f"{b['mergeBase']}..{oid}",
                             timeout=5,
-                        ).splitlines()
+                        )
                         for ul in u_lines:
                             parts = ul.split("\0", 4)
                             if len(parts) == 5:
@@ -971,7 +1080,7 @@ def analyze_repo(k, remote_compare=True):
                         pass
                 elif b["isOrphan"]:
                     try:
-                        o_lines = git(
+                        o_lines = git_lines(
                             primary_path,
                             "log",
                             "-n",
@@ -979,7 +1088,7 @@ def analyze_repo(k, remote_compare=True):
                             "--format=%H%x00%P%x00%aI%x00%an%x00%s",
                             oid,
                             timeout=5,
-                        ).splitlines()
+                        )
                         for ol in o_lines:
                             parts = ol.split("\0", 4)
                             if len(parts) == 5:
@@ -1003,7 +1112,7 @@ def analyze_repo(k, remote_compare=True):
 
             # Ancestry containment via for-each-ref --contains
             try:
-                containing_refs = git(
+                containing_refs = git_lines(
                     primary_path,
                     "for-each-ref",
                     "--contains",
@@ -1012,7 +1121,7 @@ def analyze_repo(k, remote_compare=True):
                     "refs/heads",
                     "refs/remotes/origin",
                     timeout=5,
-                ).splitlines()
+                )
                 for cref in containing_refs:
                     for target_name in ref_to_names.get(cref, []):
                         if target_name == bname or branches[target_name]["oid"] == oid:
@@ -1068,7 +1177,7 @@ def analyze_repo(k, remote_compare=True):
             pid = ""
             try:
                 diff_bytes = git_bytes(
-                    primary_path, "diff", b["mergeBase"], oid, timeout=6
+                    primary_path, "diff", *SAFE_DIFF, b["mergeBase"], oid, timeout=6
                 )
                 if len(diff_bytes) <= 2_000_000:
                     pid = _patch_id(diff_bytes)
@@ -1082,9 +1191,9 @@ def analyze_repo(k, remote_compare=True):
 
             # Tier A: git cherry
             try:
-                cherry_lines = git(
+                cherry_lines = git_lines(
                     primary_path, "cherry", default_oid, oid, timeout=5
-                ).splitlines()
+                )
                 if cherry_lines and all(ln.startswith("- ") for ln in cherry_lines):
                     add_contained(
                         bname,
@@ -1099,19 +1208,16 @@ def analyze_repo(k, remote_compare=True):
 
             # Tier B1: exact file-state match across all touched paths
             fset = branch_file_sets.get(bname)
-            if fset and 0 < len(fset) <= 150:
+            if fset:
                 try:
-                    numstat = git(
-                        primary_path,
-                        "diff",
-                        "--numstat",
-                        default_oid,
-                        oid,
-                        "--",
-                        *sorted(fset),
-                        timeout=5,
-                    )
-                    if not numstat.strip():
+                    differs = {
+                        p
+                        for _, paths in name_status(
+                            primary_path, default_oid, oid, "--no-renames", timeout=5
+                        )
+                        for p in paths
+                    }
+                    if fset.isdisjoint(differs):
                         add_contained(
                             bname,
                             default_name,
@@ -1135,20 +1241,17 @@ def analyze_repo(k, remote_compare=True):
                 )
                 continue
 
-            # Tier C: normalized subject match on default
+            # A matching title is a hint to compare, never evidence of a merge.
             norm_b = normalize_subject(b.get("messageHeadline", ""))
             if len(norm_b) >= 10:
                 b_ts = _parse_iso_ts(b.get("committedDate", ""))
                 for dsha, ddate, dsub in default_recent:
                     if normalize_subject(dsub) == norm_b:
                         if re.search(r"\(#\d+\)\s*$", dsub) or _parse_iso_ts(ddate) >= b_ts:
-                            add_contained(
-                                bname,
-                                default_name,
-                                "squash-merged",
-                                "likely",
-                                f"Matches commit {dsha[:7]} on {default_name}",
-                            )
+                            b["similarTitle"] = {
+                                "branch": default_name,
+                                "evidence": f"Same title as commit {dsha[:7]}. Compare the changes before deleting.",
+                            }
                             break
 
         # Sibling patch-equivalent duplicates
@@ -1194,7 +1297,7 @@ def analyze_repo(k, remote_compare=True):
         # Unified commit DAG across analyzed local OIDs
         if local_oids:
             try:
-                dag_lines = git(
+                dag_lines = git_lines(
                     primary_path,
                     "log",
                     "-n",
@@ -1204,7 +1307,7 @@ def analyze_repo(k, remote_compare=True):
                     "--format=%H%x00%P%x00%aI%x00%an%x00%s",
                     *list(dict.fromkeys(local_oids.values())),
                     timeout=7,
-                ).splitlines()
+                )
                 for line in dag_lines:
                     parts = line.split("\0", 4)
                     if len(parts) == 5:
@@ -1249,7 +1352,7 @@ def analyze_repo(k, remote_compare=True):
                 )
             )
 
-        # Heuristic subject match against default commits
+        # Matching titles are hints to compare, never evidence of a merge.
         for bname in analyzed_names:
             if bname == default_name:
                 continue
@@ -1262,13 +1365,10 @@ def analyze_repo(k, remote_compare=True):
                 for dsha, ddate, dsub in default_recent:
                     if normalize_subject(dsub) == norm_b:
                         if re.search(r"\(#\d+\)\s*$", dsub) or _parse_iso_ts(ddate) >= b_ts:
-                            add_contained(
-                                bname,
-                                default_name,
-                                "squash-merged",
-                                "likely",
-                                f"Matches commit {dsha[:7]} on {default_name}",
-                            )
+                            b["similarTitle"] = {
+                                "branch": default_name,
+                                "evidence": f"Same title as commit {dsha[:7]}. Compare the changes before deleting.",
+                            }
                             break
 
         if remote_compare and default_name:
@@ -1291,6 +1391,7 @@ def analyze_repo(k, remote_compare=True):
                     b["behind"] = cmp_data.get("behind_by", 0)
                     mb = (cmp_data.get("merge_base_commit") or {}).get("sha")
                     b["mergeBase"] = mb
+                    b["compared"] = True
                     st = cmp_data.get("status")
                     if st == "identical":
                         add_contained(
@@ -1406,7 +1507,7 @@ def analyze_repo(k, remote_compare=True):
         "overlapping": 0,
         "stale": 0,
         "worktrees": len(wts),
-        "dirtyWorktrees": sum(1 for w in wts if not w["bare"] and not w["dirty"]["clean"]),
+        "dirtyWorktrees": sum(1 for w in wts if is_dirty(w)),
         "prs": len(prs),
         "screenshots": 0,
     }
@@ -1496,8 +1597,8 @@ def terrain_history(k):
     if entry and _local_commit_exists(entry["path"], tips[default]):
         path = entry["path"]
         ids = list(dict.fromkeys(tips.values()))
-        found = git(path, "cat-file", "--batch-check=%(objecttype)",
-                    input_data=("\n".join(ids) + "\n").encode()).splitlines()
+        found = git_lines(path, "cat-file", "--batch-check=%(objecttype)",
+                    input_data=("\n".join(ids) + "\n").encode())
         heads = [oid for oid, kind in zip(ids, found) if kind == "commit"]
         rows = git(path, "log", "--topo-order", "--max-count=12000",
                    "--format=%H%x00%P%x00%cI%x00%s", "--stdin",
@@ -1507,7 +1608,7 @@ def terrain_history(k):
             commits[oid] = dict(id=oid, parents=parents.split(), date=date, title=title)
         rows = git(path, "for-each-ref", "refs/tags",
                    "--format=%(objectname)%00%(*objectname)%00%(refname:short)")
-        for line in rows.splitlines():
+        for line in lines(rows):
             oid, peeled, name = line.split("\0", 2)
             tags.setdefault(peeled or oid, []).append(name)
     else:
@@ -1678,15 +1779,7 @@ def details(k, sha, mode, page, file, base="", wt=0):
                 behind, ahead = [int(x) for x in lr.split()]
             except (ValueError, subprocess.SubprocessError):
                 pass
-            changes = git(
-                path,
-                "-c",
-                "core.quotePath=false",
-                "diff",
-                "--name-status",
-                base,
-                sha,
-            ).splitlines()
+            changes = ["\t".join([st, *paths]) for st, paths in name_status(path, base, sha)]
             return dict(
                 ahead=ahead,
                 behind=behind,
@@ -1710,14 +1803,14 @@ def details(k, sha, mode, page, file, base="", wt=0):
         path = None
     if mode == "history":
         if path:
-            lines = git(
+            lines = git_lines(
                 path,
                 "log",
                 sha,
                 "--skip=" + str(page * 30),
                 "-30",
                 "--format=%H%x00%aI%x00%an%x00%s",
-            ).splitlines()
+            )
             return [line.split("\0", 3) for line in lines]
         rows = api(f"{repo}/commits?sha={sha}&per_page=30&page={page + 1}")
         return [
@@ -1732,15 +1825,11 @@ def details(k, sha, mode, page, file, base="", wt=0):
     if mode == "tree":
         if path:
             return dict(
-                files=git(
-                    path,
-                    "-c",
-                    "core.quotePath=false",
-                    "ls-tree",
-                    "-r",
-                    "--name-only",
-                    sha,
-                ).splitlines()
+                files=[
+                    f
+                    for f in git(path, "ls-tree", "-r", "-z", "--name-only", sha).split("\0")
+                    if f
+                ]
             )
         tree = api(f"{repo}/git/trees/{sha}?recursive=1")
         return dict(
@@ -1757,18 +1846,13 @@ def details(k, sha, mode, page, file, base="", wt=0):
                 parents=parents,
                 author=git(path, "show", "-s", "--format=%an", sha),
                 date=git(path, "show", "-s", "--format=%aI", sha),
-                changes=git(
-                    path,
-                    "-c",
-                    "core.quotePath=false",
-                    "diff-tree",
-                    "--root",
-                    "-r",
-                    "--no-commit-id",
-                    "--name-status",
-                    *parents[:1],
-                    sha,
-                ).splitlines(),
+                changes=[
+                    "\t".join([st, *paths])
+                    for st, paths in parse_changes(git_bytes(
+                        path, "diff-tree", *SAFE_DIFF, "--root", "-r", "-z",
+                        "--no-commit-id", "--name-status", *parents[:1], sha,
+                    ))
+                ],
             )
         c = api(f"{repo}/commits/{sha}?per_page=100")
         return dict(
@@ -1784,7 +1868,7 @@ def details(k, sha, mode, page, file, base="", wt=0):
             size = int(git(path, "cat-file", "-s", sha + ":" + file))
             if size > 30000000:
                 raise ValueError()
-            return run("git", "-C", path, "show", sha + ":" + file)
+            return git_bytes(path, "cat-file", "blob", sha + ":" + file)
         return run(
             "gh",
             "api",
@@ -1923,16 +2007,19 @@ def serve():
 
 
 def main():
-    global catalog, local, PORT
+    global catalog, local, scan_roots, PORT
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--demo", action="store_true", help="Explore fictional history offline")
+    parser.add_argument("--scan", action="append", metavar="FOLDER",
+                        help="Look for checkouts directly inside this folder (repeatable). "
+                        "Replaces GTL_ROOTS and the default, the folder that contains GitTopoLog")
     args = parser.parse_args()
     os.umask(0o077)
     if args.demo:
         import demo
 
         # Separate browser storage and never inherit a Git worktree or config.
-        PORT = int(os.getenv("GTL_PORT") or os.getenv("ATC_PORT", "8431"))
+        PORT = int(os.getenv("GTL_PORT") or "8431")
         for key in list(os.environ):
             if key.startswith("GIT_"):
                 del os.environ[key]
@@ -1941,6 +2028,13 @@ def main():
             catalog, local = demo.build(Path(tmp), git)
             serve()
         return
+    chosen = args.scan or [p for p in os.getenv("GTL_ROOTS", "").split(os.pathsep) if p]
+    if chosen:
+        scan_roots = [Path(p).expanduser().resolve() for p in chosen]
+        for root in scan_roots:
+            if not root.is_dir():
+                parser.error(f"Scan folder not found: {root}")
+    print("Scanning for checkouts in " + ", ".join(map(str, scan_roots)), flush=True)
     catalog = load_catalog()
     scan()
     threading.Thread(target=loop, daemon=True).start()

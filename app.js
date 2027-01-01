@@ -258,9 +258,9 @@
         telemetry.push(
           `<span class="pill">${count(r.count, "branch")}</span>`,
         );
-        if (r.likelyContained > 0) {
+        if (r.sameAsDefault > 0) {
           telemetry.push(
-            `<span class="pill teal">~${r.likelyContained} contained</span>`,
+            `<span class="pill teal">${r.sameAsDefault} same as default</span>`,
           );
         }
         if (r.prs?.length) {
@@ -448,6 +448,14 @@
         `);
       }
     }
+    if (b.similarTitle) {
+      items.push(`
+        <div class="diag-box">
+          <div class="diag-title">? Similar title on <button class="pill" data-act="jumpBranch" data-val="${esc(b.similarTitle.branch)}">${esc(b.similarTitle.branch)}</button></div>
+          <div class="diag-ev">${esc(b.similarTitle.evidence)}</div>
+        </div>
+      `);
+    }
     if (b.contains?.length) {
       items.push(`
         <div class="diag-box">
@@ -509,7 +517,9 @@
       ? `<div class="mini-chips">
           <span class="pill cyan">WT · ${esc(b.worktree.name)}</span>
           ${
-            b.worktree.dirty?.clean
+            b.worktree.dirty?.clean == null
+              ? `<span class="pill muted">Working tree status unavailable</span>`
+              : b.worktree.dirty.clean
               ? `<span class="pill emerald">Working tree clean</span>`
               : `<span class="pill amber">${b.worktree.dirty.staged} staged · ${b.worktree.dirty.modified} modified · ${b.worktree.dirty.untracked} untracked</span>`
           }
@@ -518,7 +528,7 @@
 
     const tabs = [
       ["commits", "Commits"],
-      ["changes", `Changes (${b.changedFileCount || 0})`],
+      ["changes", b.compared ? `Changes (${b.changedFileCount || 0})` : "Changes"],
       ["screenshots", "Screenshots"],
       ["files", "Files"],
       ["activity", `Pull requests (${graphData.prs?.length || 0})`],
@@ -540,7 +550,9 @@
           ${
             !b.isDefault && b.ahead != null
               ? `<span class="pill">+${b.ahead} / -${b.behind} vs ${esc(graphData.default)}</span>`
-              : ""
+              : !b.isDefault && !b.isOrphan
+                ? `<span class="pill muted">Not compared with ${esc(graphData.default)}</span>`
+                : ""
           }
           ${b.isLocal && !b.pushed ? `<span class="pill amber">Unpushed local</span>` : ""}
         </div>
@@ -563,6 +575,16 @@
     const tabEl = $("#insp-tab-content");
     const targetBranch = b.name;
     const sha = b.oid;
+
+    // A failed request replaces the loading message in its own tab.
+    const load = async (route) => {
+      try {
+        return await read(route, { sha });
+      } catch (e) {
+        tabEl.innerHTML = `<div class="empty-state">${esc(e.message)} <button class="btn" data-act="retryInspector">Try again</button></div>`;
+        return null;
+      }
+    };
 
     if (inspTab === "activity") {
       const prHtml = b.pr
@@ -591,7 +613,7 @@
         }
       }
       if (!b.changedFiles?.length) {
-        tabEl.innerHTML = `<div class="empty-state">${b.isDefault ? "Default branch" : "No changed files vs " + esc(graphData.default)}</div>`;
+        tabEl.innerHTML = `<div class="empty-state">${b.isDefault ? "Default branch" : (b.isOrphan ? "No shared history with " : b.compared ? "No changed files vs " : "Not compared with ") + esc(graphData.default)}</div>`;
         return;
       }
       tabEl.innerHTML =
@@ -615,7 +637,8 @@
     }
 
     if (inspTab === "commits") {
-      const rows = await read("history", { sha });
+      const rows = await load("history");
+      if (!rows) return;
       if (selectedBranch !== targetBranch || inspTab !== "commits" || selectedCommit) return;
       const uniqueSet = new Set(b.uniqueCommits || []);
       tabEl.innerHTML =
@@ -624,7 +647,8 @@
       return;
     }
 
-    const tree = await read("tree", { sha });
+    const tree = await load("tree");
+    if (!tree) return;
     if (selectedBranch !== targetBranch || selectedCommit) return;
 
     if (inspTab === "files") {
@@ -960,6 +984,9 @@
           inspTab = val;
           renderInspector();
           saveHash();
+          break;
+        case "retryInspector":
+          renderInspector();
           break;
         case "selectCommit":
           selectedCommit = val;

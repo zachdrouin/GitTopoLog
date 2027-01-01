@@ -111,23 +111,11 @@
     Lua: 5,
     GLSL: 3,
   };
-  // Carry forward saved places and terrain choices from the original app.
-  function readPreference(key) {
-    const current = localStorage.getItem(key);
-    if (current !== null) return current;
-    const oldKey = key.replace(/^gtl\./, "atc.");
-    const previous = localStorage.getItem(oldKey);
-    if (previous !== null) {
-      localStorage.setItem(key, previous);
-      localStorage.removeItem(oldKey);
-    }
-    return previous;
-  }
   function habitat(key, r) {
     const storage = "gtl.terrain." + key;
     let manual = null;
     try {
-      manual = readPreference(storage);
+      manual = localStorage.getItem(storage);
     } catch {}
     if (!/^[0-5]$/.test(manual)) manual = null;
     const match =
@@ -156,7 +144,7 @@
   const lastPlace = (demo) => demo ? "gtl.demo.place" : "gtl.trail.place";
   function readPlace(demo) {
     try {
-      return new URLSearchParams(readPreference(lastPlace(demo)) || "");
+      return new URLSearchParams(localStorage.getItem(lastPlace(demo)) || "");
     } catch {
       return new URLSearchParams();
     }

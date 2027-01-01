@@ -1,3 +1,4 @@
+import json
 import subprocess
 import tempfile
 import unittest
@@ -330,7 +331,203 @@ class GraphAnalysisTests(unittest.TestCase):
         ):
             g = server.analyze_repo(key, remote_compare=False)
         self.assertEqual(g["branches"]["codex/same"]["status"], "merged")
-        self.assertEqual(g["branches"]["codex/squash"]["status"], "squash-merged")
+        # A matching title suggests a comparison, but never counts as a merge.
+        squash = g["branches"]["codex/squash"]
+        self.assertNotIn(squash["status"], ("merged", "squash-merged", "contained"))
+        self.assertEqual(squash["similarTitle"]["branch"], "main")
+        self.assertIsNone(squash["ahead"])
+
+
+class ScanTests(unittest.TestCase):
+    """Run the real scan over checkouts in a temporary folder."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        for name, value in (
+            ("scan_roots", [self.root]),
+            ("local", {}),
+            ("alternates", {}),
+            ("catalog", {}),
+            ("graph_cache", server.OrderedDict()),
+        ):
+            patcher = patch.object(server, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        offline = patch.object(server, "api", side_effect=OSError("offline"))
+        offline.start()
+        self.addCleanup(offline.stop)
+
+    def repo(self, name="demo"):
+        path = self.root / name
+        _init_repo(path)
+        return path
+
+    def commit(self, repo, file, title, content="new\n"):
+        target = repo / file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-m", title)
+
+    def scan(self, key="acme/demo"):
+        server.scan()
+        server.catalog = {"login": "acme", "synced": 1, "repos": {key: {
+            "name": "demo", "default": "main", "branches": {}, "prs": [], "count": 1}}}
+        return server.analyze_repo(key, remote_compare=False)
+
+    def test_checkout_config_cannot_run_programs(self):
+        repo = self.repo()
+        self.commit(repo, ".gitattributes", "Attributes", "*.md diff=x filter=x\n")
+        _git(repo, "checkout", "-b", "work")
+        self.commit(repo, "README.md", "Edit the readme", "edited\n")
+        markers = self.root / "ran"
+        markers.mkdir()
+        trap = self.root / "trap.sh"
+        trap.write_text(f'#!/bin/sh\ntouch "{markers}/$1"\ncat\n')
+        trap.chmod(0o755)
+        for key, name in (
+            ("core.fsmonitor", "fsmonitor"),
+            ("diff.external", "external"),
+            ("diff.x.command", "driver"),
+            ("diff.x.textconv", "textconv"),
+            ("filter.x.clean", "clean"),
+            ("filter.x.process", "process"),
+        ):
+            _git(repo, "config", key, f"{trap} {name}")
+        gpg = self.root / "gpg.sh"
+        gpg.write_text(f'#!/bin/sh\ntouch "{markers}/gpg"\n')
+        gpg.chmod(0o755)
+        _git(repo, "config", "log.showSignature", "true")
+        _git(repo, "config", "gpg.program", str(gpg))
+        hook = repo / ".git/hooks/post-index-change"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f'#!/bin/sh\ntouch "{markers}/hook"\n')
+        hook.chmod(0o755)
+        (repo / "README.md").write_text("EDITED\n")  # Same size, so Git must read it.
+
+        graph = self.scan()
+        sha = graph["branches"]["work"]["oid"]
+        base = graph["branches"]["main"]["oid"]
+        for mode in ("history", "tree", "commit", "diff"):
+            server.details("acme/demo", sha, mode, 0, "", base=base)
+        server.terrain_history("acme/demo")
+        self.assertEqual([p.name for p in markers.iterdir()], [])
+        self.assertEqual(graph["worktrees"][0]["dirty"]["modified"], 1)
+
+        # Git cannot override this name on the command line, so skip the status.
+        _git(repo, "config", "filter.a=b.clean", f"{trap} equals")
+        server.scan()
+        self.assertIsNone(server.local["acme/demo"]["worktrees"][0]["dirty"]["clean"])
+        self.assertEqual([p.name for p in markers.iterdir()], [])
+
+    def test_unmerged_work_is_never_reported_as_merged(self):
+        repo = self.repo()
+        for branch, file in (("same-title", "only-here.py"), ("odd-name", 'we"ird\té.txt'),
+                             ("magic-name", ":(exclude)x")):
+            _git(repo, "checkout", "-b", branch, "main")
+            self.commit(repo, file, "Update dependencies" if branch == "same-title" else "Add " + branch)
+        _git(repo, "checkout", "main")
+        self.commit(repo, "other.txt", "Update dependencies (#9)")
+        branches = self.scan()["branches"]
+        for name in ("same-title", "odd-name", "magic-name"):
+            self.assertEqual(branches[name]["status"], "active", name)
+            self.assertEqual(branches[name]["containedBy"], [], name)
+        self.assertEqual(branches["same-title"]["similarTitle"]["branch"], "main")
+        self.assertEqual(branches["odd-name"]["changedFiles"][0]["path"], 'we"ird\té.txt')
+
+    def test_matching_file_contents_still_count_as_merged(self):
+        repo = self.repo()
+        _git(repo, "checkout", "-b", "work")
+        self.commit(repo, "a.txt", "First half", "one\n")
+        self.commit(repo, "a.txt", "Second half", "two\n")
+        _git(repo, "checkout", "main")
+        self.commit(repo, "a.txt", "Different route", "other\n")
+        self.commit(repo, "a.txt", "Same destination", "two\n")
+        self.assertEqual(self.scan()["branches"]["work"]["status"], "squash-merged")
+
+    def test_branches_beyond_the_limit_are_not_compared(self):
+        repo = self.repo()
+        tree = _git(repo, "rev-parse", "HEAD^{tree}")
+        for i in range(65):
+            sha = _git(repo, "commit-tree", tree, "-p", "HEAD", "-m", f"Change number {i}")
+            _git(repo, "branch", f"b{i}", sha)
+        branches = self.scan()["branches"]
+        skipped = [b for b in branches.values() if not b["compared"]]
+        self.assertEqual(len(skipped), 6)
+        self.assertTrue(all(b["ahead"] is None and b["behind"] is None for b in skipped))
+
+    def test_unreadable_status_is_unknown(self):
+        repo = self.repo()
+        (repo / ".git/index").write_text("junk")
+        graph = self.scan()
+        self.assertIsNone(graph["worktrees"][0]["dirty"]["clean"])
+        self.assertEqual(graph["summary"]["dirtyWorktrees"], 0)
+
+    def test_unpushed_branches_in_two_clones(self):
+        first = self.repo("one")
+        second = self.root / "two"
+        _git(self.root, "clone", str(first), str(second))
+        _git(second, "remote", "set-url", "origin", "https://github.com/acme/demo.git")
+        for repo, branch in ((first, "in-one"), (second, "in-two")):
+            _git(repo, "checkout", "-b", branch)
+            self.commit(repo, branch, "Work " + branch)
+        graph = self.scan()
+        for name in ("in-one", "in-two"):
+            b = graph["branches"][name]
+            self.assertEqual((b["ahead"], b["behind"]), (1, 0), name)
+            rows = server.details("acme/demo", b["oid"], "history", 0, "")
+            self.assertEqual(rows[0][3], "Work " + name)
+
+    def test_partial_clone_is_left_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            _init_repo(source)
+            _git(source, "config", "uploadpack.allowFilter", "true")
+            _git(source, "checkout", "-b", "work")
+            self.commit(source, "new.txt", "Add a file")
+            clone = self.root / "partial"
+            _git(self.root, "clone", "--filter=blob:none", "--no-checkout", source.as_uri(), str(clone))
+            objects = lambda: sorted(p for p in (clone / ".git/objects").rglob("*") if p.is_file())
+            before = objects()
+            # The origin stays reachable, so an accidental fetch would succeed.
+            with patch.object(server, "slug", return_value="acme/demo"):
+                graph = self.scan()
+            self.assertEqual(objects(), before)
+            self.assertEqual(graph["branches"]["work"]["changedFiles"],
+                             [{"status": "A", "path": "new.txt"}])
+
+    def test_accented_screenshots_and_unusual_titles(self):
+        repo = self.repo()
+        self.commit(repo, "a.txt", "left\u2028right")
+        (repo / "screenshots").mkdir()
+        (repo / "screenshots/café.jpg").write_bytes(b"image")
+        graph = self.scan()
+        self.assertEqual([i["file"] for i in graph["workingImages"]], ["screenshots/café.jpg"])
+        self.assertEqual(server.details("acme/demo", "", "workimage", 0, "screenshots/café.jpg"), b"image")
+        rows = server.details("acme/demo", graph["branches"]["main"]["oid"], "history", 0, "")
+        self.assertEqual([r[3] for r in rows], ["left\u2028right", "Initial commit"])
+
+
+class SyncTests(unittest.TestCase):
+    def test_one_blocked_organization_does_not_stop_the_sync(self):
+        good = dict(nameWithOwner="acme/demo", isPrivate=False, description="", pushedAt="",
+                    primaryLanguage=None, defaultBranchRef=None, refs=dict(totalCount=0, nodes=[]),
+                    pullRequests=dict(nodes=[None]))
+        body = {"errors": [{"message": "SAML"}], "data": {"viewer": {"login": "acme", "repositories": {
+            "pageInfo": {"hasNextPage": False}, "nodes": [None, good]}}}}
+        failure = subprocess.CalledProcessError(1, "gh", output=json.dumps(body).encode())
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(server, "CACHE", Path(tmp) / "cache.json"),
+            patch.object(server, "catalog", {}),
+            patch.object(server, "error", ""),
+            patch.object(server, "run", side_effect=failure),
+        ):
+            server.refresh()
+            self.assertEqual(list(server.catalog["repos"]), ["acme/demo"])
+            self.assertIn("could not be read", server.error)
 
 
 class TerrainHistory(unittest.TestCase):

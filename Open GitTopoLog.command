@@ -7,7 +7,7 @@ if [[ "$1" == "--demo" ]]; then
     mode=demo
     port=8431
 fi
-url="http://127.0.0.1:${GTL_PORT:-${ATC_PORT:-$port}}/"
+url="http://127.0.0.1:${GTL_PORT:-$port}/"
 ready() {
     curl --noproxy '*' --max-time 2 -fsD - -o /dev/null "$url" | grep -qi "^X-GTL-Mode: $mode"
 }
