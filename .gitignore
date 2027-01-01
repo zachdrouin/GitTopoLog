@@ -1,0 +1,15 @@
+# Local repository metadata, credentials and browser captures
+.github-cache.*
+.env
+.env.*
+.playwright-cli/
+output/
+screenshots/
+*.log
+
+# Development files
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.DS_Store

@@ -1,0 +1,4 @@
+* text=auto
+*.command text eol=lf
+*.jpg binary
+vendor/three.min.js -text -diff linguist-vendored
