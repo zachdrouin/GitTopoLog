@@ -4,6 +4,12 @@ GitTopoLog is an experimental 3D explorer for Git history. Walk from the first c
 
 ![Replaying a branch: the camera follows the trail from the first commit to the summit](docs/replay.gif)
 
+## Why I made it
+
+This started as an experiment with two goals. I wanted to play with the 3D rendering that many newer AI models can handle, to see what it looked like and how easy it was. I also wanted a way to see how messy a project really gets, given the speed and volume of AI-assisted coding.
+
+Made by [Zach Drouin](https://zachdrouin.com).
+
 ## Try it offline
 
 You need Python 3.10+, Git 2.28+ and a modern browser. WebGL 2 enables the 3D view. The demo runs locally without a GitHub account, a network connection or a build step.
